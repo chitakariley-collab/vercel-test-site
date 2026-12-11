@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>CAD Physics Sim</title>
+<style>
+:root{--bg:#0a0a0a;--fg:#e8e8e8;--acc:#3b9cff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px system-ui,sans-serif;overflow:hidden;touch-action:none}
+#bar{position:fixed;top:0;left:0;right:0;height:48px;display:flex;gap:6px;align-items:center;padding:6px;overflow-x:auto;background:#111;border-bottom:1px solid #222;z-index:2;touch-action:pan-x}
+button{flex:0 0 auto;background:#1a1a1a;color:var(--fg);border:1px solid #333;border-radius:8px;padding:8px 10px;font:inherit}
+button.on{background:var(--acc);border-color:var(--acc);color:#000}
+label{flex:0 0 auto;display:flex;align-items:center;gap:4px;color:#999}
+input[type=range]{width:70px}
+#c{position:fixed;top:48px;left:0;width:100%;height:calc(100% - 78px)}
+#st{position:fixed;bottom:0;left:0;right:0;height:30px;padding:7px 10px;color:#888;background:#111;border-top:1px solid #222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+</style>
+</head>
+<body>
+<div id="bar">
+  <button data-t="drag" class="on">✋ Drag</button>
+  <button data-t="box">▭ Box</button>
+  <button data-t="circle">◯ Circle</button>
+  <button data-t="wall">▬ Fixed</button>
+  <button data-t="pin">📌 Pin</button>
+  <button data-t="spring">〰 Spring</button>
+  <button data-t="rod">⎯ Rod</button>
+  <button data-t="del">🗑 Delete</button>
+  <button id="pp">⏸ Pause</button>
+  <button id="clr">Clear</button>
+  <label>Gravity <input id="grav" type="range" min="-1" max="2" step="0.1" value="1"></label>
+  <label>Bounce <input id="rest" type="range" min="0" max="1" step="0.05" value="0.3"></label>
+</div>
+<canvas id="c"></canvas>
+<div id="st"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<script>
+const {Engine,Bodies,Body,Composite,Constraint,Query}=Matter;
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),st=document.getElementById('st');
+const engine=Engine.create();
+const G=20; // 1 grid cell = 1 unit = 20px
+let W=0,H=0,tool='drag',paused=false,walls=[];
+let start=null,cur=null,dc=null;
+const HINTS={drag:'Drag shapes around',box:'Drag to draw a box',circle:'Drag from center to set radius',wall:'Drag to draw a fixed (static) box',pin:'Tap a shape to pin it in place',spring:'Drag from a shape/point to another',rod:'Drag from a shape/point to another (rigid)',del:'Tap a shape to delete it'};
+const snap=v=>Math.round(v/G)*G;
+
+function makeWalls(){
+  Composite.remove(engine.world,walls);
+  const t=60,o={isStatic:true,label:'wall',friction:0.6};
+  walls=[Bodies.rectangle(W/2,H+t/2-2,W*3,t,o),Bodies.rectangle(-t/2+2,H/2,t,H*3,o),Bodies.rectangle(W+t/2-2,H/2,t,H*3,o)];
+  Composite.add(engine.world,walls);
+}
+function resize(){W=cv.clientWidth;H=cv.clientHeight;cv.width=W;cv.height=H;makeWalls();}
+function opts(extra){return Object.assign({restitution:+document.getElementById('rest').value,friction:0.5},extra||{});}
+
+function addBox(x,y,w,h,stat,angle){
+  const b=Bodies.rectangle(x,y,w,h,opts({isStatic:!!stat,label:stat?'static':'dyn'}));
+  b.dim=[w,h]; if(angle)Body.setAngle(b,angle); Composite.add(engine.world,b); return b;
+}
+function addCircle(x,y,r,stat){
+  const b=Bodies.circle(x,y,r,opts({isStatic:!!stat,label:stat?'static':'dyn'}));
+  b.dim=[r*2]; Composite.add(engine.world,b); return b;
+}
+function addPin(b,p){
+  Composite.add(engine.world,Constraint.create({bodyA:b,pointA:{x:p.x-b.position.x,y:p.y-b.position.y},pointB:{x:p.x,y:p.y},stiffness:1,length:0}));
+}
+function removeBody(b){
+  Composite.allConstraints(engine.world).forEach(c=>{if(c.bodyA===b||c.bodyB===b)Composite.remove(engine.world,c);});
+  Composite.remove(engine.world,b);
+}
+function clearAll(){
+  Composite.clear(engine.world,false); walls=[]; dc=null; makeWalls();
+}
+function scene(){
+  const bx=W*0.25, floor=H;
+  for(let i=0;i<3;i++)for(let j=0;j<3-i;j++)addBox(snap(bx)+j*40+i*20,floor-20-i*40,40,40);
+  addBox(W*0.6,H*0.6,200,20,true,-0.35);
+  addCircle(W*0.5,H*0.2,20); addCircle(W*0.55,H*0.1,30);
+  const pv=addBox(W*0.8,H*0.2,20,100,false);
+  Composite.add(engine.world,Constraint.create({bodyA:pv,pointA:{x:0,y:-50},pointB:{x:W*0.8,y:H*0.2-50},stiffness:1,length:0}));
+  Body.setVelocity(pv,{x:6,y:0});
+}
+
+function pos(e){const r=cv.getBoundingClientRect();return {x:e.clientX-r.left,y:e.clientY-r.top};}
+function hit(p){return Query.point(Composite.allBodies(engine.world),p).filter(b=>b.label!=='wall')[0];}
+
+cv.addEventListener('pointerdown',e=>{
+  e.preventDefault(); cv.setPointerCapture(e.pointerId);
+  const p=pos(e); cur=p;
+  if(tool==='drag'){
+    const b=hit(p);
+    if(b&&!b.isStatic){
+      dc=Constraint.create({pointA:{x:p.x,y:p.y},bodyB:b,pointB:{x:p.x-b.position.x,y:p.y-b.position.y},stiffness:0.15,damping:0.1,length:0});
+      dc.isDrag=true; Composite.add(engine.world,dc);
+    }
+  } else if(tool==='del'){const b=hit(p);if(b)removeBody(b);}
+  else if(tool==='pin'){const b=hit(p);if(b)addPin(b,p);}
+  else if(tool==='box'||tool==='wall'||tool==='circle'){start={x:snap(p.x),y:snap(p.y)};}
+  else if(tool==='spring'||tool==='rod'){start={x:p.x,y:p.y,b:hit(p)};}
+});
+cv.addEventListener('pointermove',e=>{
+  const p=pos(e); cur=p;
+  if(dc){dc.pointA.x=p.x;dc.pointA.y=p.y;}
+});
+function finish(e){
+  const p=pos(e);
+  if(dc){Composite.remove(engine.world,dc);dc=null;}
+  if(start){
+    const x1=snap(p.x),y1=snap(p.y);
+    if(tool==='box'||tool==='wall'){
+      const w=Math.abs(x1-start.x),h=Math.abs(y1-start.y);
+      if(w>=G&&h>=G)addBox((start.x+x1)/2,(start.y+y1)/2,w,h,tool==='wall');
+    } else if(tool==='circle'){
+      const r=Math.max(G/2,Math.round(Math.hypot(x1-start.x,y1-start.y)/(G/2))*(G/2));
+      addCircle(start.x,start.y,r);
+    } else {
+      const a=start.b,b=hit(p);
+      if((a||b)&&a!==b){
+        const c={stiffness:tool==='rod'?1:0.02,damping:tool==='rod'?0:0.05};
+        if(a){c.bodyA=a;c.pointA={x:start.x-a.position.x,y:start.y-a.position.y};}else c.pointA={x:start.x,y:start.y};
+        if(b){c.bodyB=b;c.pointB={x:p.x-b.position.x,y:p.y-b.position.y};}else c.pointB={x:p.x,y:p.y};
+        Composite.add(engine.world,Constraint.create(c));
+      }
+    }
+  }
+  start=null;cur=null;
+}
+cv.addEventListener('pointerup',finish);
+cv.addEventListener('pointercancel',finish);
+
+document.querySelectorAll('button[data-t]').forEach(b=>b.onclick=()=>{
+  tool=b.dataset.t;document.querySelectorAll('button[data-t]').forEach(x=>x.classList.toggle('on',x===b));
+});
+document.getElementById('pp').onclick=e=>{paused=!paused;e.target.textContent=paused?'▶ Play':'⏸ Pause';};
+document.getElementById('clr').onclick=clearAll;
+document.getElementById('grav').oninput=e=>{engine.gravity.y=+e.target.value;};
+window.addEventListener('resize',resize);
+
+function endpoint(b,pt){return b?{x:b.position.x+pt.x,y:b.position.y+pt.y}:{x:pt.x,y:pt.y};}
+function drawGrid(){
+  ctx.lineWidth=1;
+  for(let x=0;x<=W;x+=G){ctx.strokeStyle=(x/G)%5?'#161616':'#262626';ctx.beginPath();ctx.moveTo(x+.5,0);ctx.lineTo(x+.5,H);ctx.stroke();}
+  for(let y=0;y<=H;y+=G){ctx.strokeStyle=((H-y)/G)%5?'#161616':'#262626';ctx.beginPath();ctx.moveTo(0,y+.5);ctx.lineTo(W,y+.5);ctx.stroke();}
+}
+function drawBody(b){
+  if(b.label==='wall')return;
+  const stat=b.isStatic;
+  ctx.lineWidth=2;
+  ctx.fillStyle=stat?'rgba(255,255,255,.08)':'rgba(59,156,255,.15)';
+  ctx.strokeStyle=stat?'#999':'#3b9cff';
+  ctx.beginPath();
+  if(b.circleRadius){
+    ctx.arc(b.position.x,b.position.y,b.circleRadius,0,Math.PI*2);
+    ctx.fill();ctx.stroke();
+    ctx.beginPath();ctx.moveTo(b.position.x,b.position.y);
+    ctx.lineTo(b.position.x+Math.cos(b.angle)*b.circleRadius,b.position.y+Math.sin(b.angle)*b.circleRadius);ctx.stroke();
+  } else {
+    const v=b.vertices;ctx.moveTo(v[0].x,v[0].y);for(let i=1;i<v.length;i++)ctx.lineTo(v[i].x,v[i].y);
+    ctx.closePath();ctx.fill();ctx.stroke();
+  }
+  if(b.dim){
+    ctx.fillStyle='#8ab';ctx.font='10px monospace';ctx.textAlign='center';
+    const t=b.dim.length===1?'Ø'+(b.dim[0]/G):(b.dim[0]/G)+'×'+(b.dim[1]/G);
+    ctx.fillText(t,b.position.x,b.position.y+3);
+  }
+}
+function drawCons(){
+  Composite.allConstraints(engine.world).forEach(c=>{
+    const a=endpoint(c.bodyA,c.pointA),b=endpoint(c.bodyB,c.pointB);
+    if(c.isDrag){ctx.strokeStyle='#ff4';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();return;}
+    if(c.length<1&&c.stiffness>=1){ctx.fillStyle='#f55';ctx.beginPath();ctx.arc(b.x,b.y,4,0,7);ctx.fill();return;}
+    ctx.strokeStyle=c.stiffness>=1?'#ddd':'#fa3';ctx.lineWidth=2;
+    ctx.setLineDash(c.stiffness>=1?[]:[6,4]);
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.setLineDash([]);
+    ctx.fillStyle=ctx.strokeStyle;
+    [a,b].forEach(q=>{ctx.beginPath();ctx.arc(q.x,q.y,3,0,7);ctx.fill();});
+  });
+}
+function drawPreview(){
+  if(!start||!cur)return;
+  ctx.strokeStyle='#4f4';ctx.setLineDash([5,4]);ctx.lineWidth=1.5;ctx.fillStyle='#4f4';ctx.font='11px monospace';ctx.textAlign='left';
+  if(tool==='box'||tool==='wall'){
+    const x1=snap(cur.x),y1=snap(cur.y);
+    ctx.strokeRect(start.x,start.y,x1-start.x,y1-start.y);
+    ctx.fillText(Math.abs(x1-start.x)/G+'×'+Math.abs(y1-start.y)/G,x1+6,y1-6);
+  } else if(tool==='circle'){
+    const r=Math.max(G/2,Math.round(Math.hypot(snap(cur.x)-start.x,snap(cur.y)-start.y)/(G/2))*(G/2));
+    ctx.beginPath();ctx.arc(start.x,start.y,r,0,Math.PI*2);ctx.stroke();
+    ctx.fillText('Ø'+(2*r/G),start.x+r+6,start.y);
+  } else if(tool==='spring'||tool==='rod'){
+    ctx.beginPath();ctx.moveTo(start.x,start.y);ctx.lineTo(cur.x,cur.y);ctx.stroke();
+    ctx.fillText((Math.hypot(cur.x-start.x,cur.y-start.y)/G).toFixed(1),cur.x+6,cur.y-6);
+  }
+  ctx.setLineDash([]);
+}
+
+let last=performance.now(),acc=0,fpsT=last,frames=0,fps=0;
+function loop(now){
+  const dt=Math.min(now-last,50);last=now;
+  if(!paused){acc+=dt;while(acc>=1000/60){Engine.update(engine,1000/60);acc-=1000/60;}}
+  ctx.clearRect(0,0,W,H);
+  drawGrid();
+  Composite.allBodies(engine.world).forEach(drawBody);
+  drawCons();drawPreview();
+  frames++;if(now-fpsT>=1000){fps=frames;frames=0;fpsT=now;}
+  st.textContent=HINTS[tool]+'  ·  bodies '+(Composite.allBodies(engine.world).length-walls.length)+'  ·  1 cell = 1 unit  ·  '+fps+' fps';
+  requestAnimationFrame(loop);
+}
+resize();scene();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
